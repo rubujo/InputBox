@@ -14,17 +14,14 @@ permissions:
   pages: write
   id-token: write
 
-# 僅保留同一分支最新的一次部署，避免過時工作流持續消耗 runner 資源。
+# 僅保留單一並行部署佇列，但不中斷進行中的正式部署，避免後端部署狀態卡住。
 concurrency:
   group: "pages-${{ github.ref }}"
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
-  deploy:
+  build:
     timeout-minutes: 15
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
     # 鎖定 Playwright 1.59.1 支援的系統，避免 ubuntu-latest 升級造成瀏覽器安裝失敗。
     runs-on: ubuntu-24.04
     steps:
@@ -82,6 +79,14 @@ jobs:
           # 上傳準備好的 _site 目錄。
           path: "_site"
 
+  deploy:
+    needs: build
+    timeout-minutes: 10
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-24.04
+    steps:
       - name: 部署至 GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v5
