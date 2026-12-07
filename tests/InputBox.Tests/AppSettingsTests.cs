@@ -460,6 +460,71 @@ public sealed class AppSettingsTests : IDisposable
     }
 
     /// <summary>
+    /// 目標設定檔已存在時，連續多輪併發呼叫 WriteConfigToFile 應保留有效 JSON，且每輪結束後皆不殘留暫存檔。
+    /// </summary>
+    [Fact]
+    public async Task WriteConfigToFile_RepeatedConcurrentWritesWhenConfigExists_LeavesValidJsonAndNoTempFiles()
+    {
+        MethodInfo writeMethod = typeof(AppSettings).GetMethod(
+            "WriteConfigToFile",
+            BindingFlags.NonPublic | BindingFlags.Static)
+            ?? throw new InvalidOperationException("找不到 WriteConfigToFile 方法。");
+
+        await File.WriteAllTextAsync(
+            ConfigPath,
+            "{\"HotKeyKey\":\"I\"}",
+            System.Text.Encoding.UTF8,
+            TestContext.Current.CancellationToken);
+
+        for (int round = 0; round < 5; round++)
+        {
+            Task[] tasks = [..
+                Enumerable.Range(0, 8)
+                    .Select(i => Task.Run(
+                        () => writeMethod.Invoke(null, [$"{{\"HotKeyKey\":\"F{((round + i) % 12) + 1}\"}}"]),
+                        TestContext.Current.CancellationToken))];
+
+            await Task.WhenAll(tasks);
+
+            Assert.True(File.Exists(ConfigPath));
+
+            string json = await File.ReadAllTextAsync(ConfigPath, TestContext.Current.CancellationToken);
+            using JsonDocument _ = JsonDocument.Parse(json);
+
+            string[] tempFiles = Directory.GetFiles(AppSettings.ConfigDirectory, "appsettings.json*.tmp");
+            Assert.Empty(tempFiles);
+        }
+    }
+
+    /// <summary>
+    /// 當設定檔被外部程序獨占鎖定導致替換失敗時，WriteConfigToFile 應安全捕捉例外並清除本次建立的暫存檔。
+    /// </summary>
+    [Fact]
+    public void WriteConfigToFile_WhenTargetLocked_FailsGracefullyAndDeletesTempFile()
+    {
+        MethodInfo writeMethod = typeof(AppSettings).GetMethod(
+            "WriteConfigToFile",
+            BindingFlags.NonPublic | BindingFlags.Static)
+            ?? throw new InvalidOperationException("找不到 WriteConfigToFile 方法。");
+
+        File.WriteAllText(ConfigPath, "{\"HotKeyKey\":\"I\"}", System.Text.Encoding.UTF8);
+
+        using FileStream lockedStream = new(
+            ConfigPath,
+            FileMode.Open,
+            FileAccess.ReadWrite,
+            FileShare.None);
+
+        Exception? invocationException = Record.Exception(
+            () => writeMethod.Invoke(null, ["{\"HotKeyKey\":\"F12\"}"]));
+
+        Assert.Null(invocationException);
+
+        string[] tempFiles = Directory.GetFiles(AppSettings.ConfigDirectory, "appsettings.json*.tmp");
+        Assert.Empty(tempFiles);
+    }
+
+    /// <summary>
     /// 其他尚在進行中的新鮮暫存檔不應被目前這次儲存流程誤刪，避免併發寫入時後續 Move/Replace 因找不到檔案而失敗。
     /// </summary>
     [Fact]
