@@ -756,6 +756,12 @@ public class AppSettings
     private static readonly Lock ConfigLock = new();
 
     /// <summary>
+    /// 序列化設定檔磁碟持久化流程的專用鎖，與 <see cref="ConfigLock"/> 分離以避免 I/O 阻塞記憶體內設定存取，
+    /// 並防止同一程序內多次併發存檔競爭替換目標檔案。
+    /// </summary>
+    private static readonly Lock ConfigPersistenceLock = new();
+
+    /// <summary>
     /// 載入設定
     /// </summary>
     public static void Load()
@@ -891,15 +897,18 @@ public class AppSettings
     /// </summary>
     public static void Save()
     {
-        // 只在鎖內進行序列化（讀取 Current），I/O 操作在鎖外執行。
-        string jsonContent;
-
-        lock (ConfigLock)
+        // 使用獨立的持久化鎖確保序列化快照與磁碟寫入順序一致，同時避免磁碟 I/O 持有 ConfigLock。
+        lock (ConfigPersistenceLock)
         {
-            jsonContent = JsonSerializer.Serialize(Current, Options);
-        }
+            string jsonContent;
 
-        WriteConfigToFile(jsonContent);
+            lock (ConfigLock)
+            {
+                jsonContent = JsonSerializer.Serialize(Current, Options);
+            }
+
+            WriteConfigToFile(jsonContent);
+        }
     }
 
     /// <summary>
@@ -909,75 +918,79 @@ public class AppSettings
     /// <param name="jsonContent">已序列化、準備寫入磁碟的 JSON 字串內容。</param>
     private static void WriteConfigToFile(string jsonContent)
     {
-        // 使用唯一 GUID 暫存檔名進行原子寫入，避免與其他同步保存流程互相覆寫。
-        string tempPath = Path.Combine(
-            ConfigDirectory,
-            $"{Path.GetFileName(ConfigPath)}.{Guid.NewGuid():N}.tmp");
-
-        RegisterActiveConfigTempFile(tempPath);
-
-        try
+        lock (ConfigPersistenceLock)
         {
-            // 確保資料夾存在。
-            if (!Directory.Exists(ConfigDirectory))
+            // 使用唯一 GUID 暫存檔名進行原子寫入，避免與其他同步保存流程互相覆寫。
+            string tempPath = Path.Combine(
+                ConfigDirectory,
+                $"{Path.GetFileName(ConfigPath)}.{Guid.NewGuid():N}.tmp");
+            string registeredTempPath = tempPath;
+
+            RegisterActiveConfigTempFile(registeredTempPath);
+
+            try
             {
-                Directory.CreateDirectory(ConfigDirectory);
+                // 確保資料夾存在。
+                if (!Directory.Exists(ConfigDirectory))
+                {
+                    Directory.CreateDirectory(ConfigDirectory);
+                }
+
+                // 寫入臨時檔案。使用唯一檔名避免多執行緒保存時互相覆寫。
+                File.WriteAllText(tempPath, jsonContent, Utf8NoBom);
+
+                // 記錄最後一次 I/O 失敗原因，供所有重試都失敗時重新拋出。
+                Exception? lastIoException = null;
+                // 以指數退避降低短暫檔案鎖競爭的衝擊。
+                int delayMs = 20;
+
+                // 寫入成功後，再原子性地替換原有檔案。
+                // 使用唯一暫存檔 + 指數退避重試，降低防毒軟體或同步工具造成的短暫鎖定風險。
+                for (int attempt = 1; attempt <= 5; attempt++)
+                {
+                    try
+                    {
+                        if (File.Exists(ConfigPath))
+                        {
+                            File.Replace(tempPath, ConfigPath, destinationBackupFileName: null, ignoreMetadataErrors: true);
+                        }
+                        else
+                        {
+                            File.Move(tempPath, ConfigPath, overwrite: true);
+                        }
+
+                        tempPath = string.Empty;
+                        return;
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        lastIoException = ex;
+
+                        if (attempt >= 5)
+                        {
+                            break;
+                        }
+
+                        Thread.Sleep(delayMs);
+                        delayMs *= 2;
+                    }
+                }
+
+                throw lastIoException ?? new IOException("設定檔替換失敗。");
             }
-
-            // 寫入臨時檔案。使用唯一檔名避免多執行緒保存時互相覆寫。
-            File.WriteAllText(tempPath, jsonContent, Utf8NoBom);
-
-            // 記錄最後一次 I/O 失敗原因，供所有重試都失敗時重新拋出。
-            Exception? lastIoException = null;
-            // 以指數退避降低短暫檔案鎖競爭的衝擊。
-            int delayMs = 20;
-
-            // 寫入成功後，再原子性地替換原有檔案。
-            // 使用唯一暫存檔 + 指數退避重試，降低防毒軟體或同步工具造成的短暫鎖定風險。
-            for (int attempt = 1; attempt <= 5; attempt++)
+            catch (Exception ex)
             {
-                try
-                {
-                    if (File.Exists(ConfigPath))
-                    {
-                        File.Replace(tempPath, ConfigPath, destinationBackupFileName: null, ignoreMetadataErrors: true);
-                    }
-                    else
-                    {
-                        File.Move(tempPath, ConfigPath);
-                    }
+                // 記錄儲存失敗原因。
+                LoggerService.LogException(ex, "設定檔儲存失敗（WriteConfigToFile）");
 
-                    UnregisterActiveConfigTempFile(tempPath);
-                    tempPath = string.Empty;
-                    return;
-                }
-                catch (IOException ex) when (attempt < 5)
-                {
-                    lastIoException = ex;
-                    Thread.Sleep(delayMs);
-                    delayMs *= 2;
-                }
-                catch (IOException ex)
-                {
-                    lastIoException = ex;
-                    break;
-                }
+                Debug.WriteLine($"無法儲存設定檔：{ex.Message}");
             }
-
-            throw lastIoException ?? new IOException("設定檔替換失敗。");
-        }
-        catch (Exception ex)
-        {
-            // 記錄儲存失敗原因。
-            LoggerService.LogException(ex, "設定檔儲存失敗（WriteConfigToFile）");
-
-            Debug.WriteLine($"無法儲存設定檔：{ex.Message}");
-        }
-        finally
-        {
-            UnregisterActiveConfigTempFile(tempPath);
-            TryDeleteConfigTempFile(tempPath);
-            CleanupConfigTempFiles();
+            finally
+            {
+                UnregisterActiveConfigTempFile(registeredTempPath);
+                TryDeleteConfigTempFile(tempPath);
+                CleanupConfigTempFiles();
+            }
         }
     }
 
@@ -1056,17 +1069,34 @@ public class AppSettings
             return;
         }
 
-        try
-        {
-            File.Delete(tempPath);
-        }
-        catch (IOException)
-        {
+        int delayMs = 10;
 
-        }
-        catch (UnauthorizedAccessException)
+        for (int attempt = 1; attempt <= 5; attempt++)
         {
+            try
+            {
+                File.Delete(tempPath);
 
+                if (!File.Exists(tempPath))
+                {
+                    return;
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                if (attempt >= 5)
+                {
+                    return;
+                }
+            }
+
+            if (attempt >= 5)
+            {
+                return;
+            }
+
+            Thread.Sleep(delayMs);
+            delayMs *= 2;
         }
     }
 

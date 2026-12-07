@@ -12,7 +12,7 @@
 | 測試類別 | 被測目標 | 測試數 |
 |---|---|---|
 | `AnnouncementServiceTests` | `AnnouncementService` 訊息排隊、Dispose 行為與關閉時背景工作退出保護，以及 `AnnouncerLabel` 必要 A11y 預設值回歸保護 | 6 |
-| `AppSettingsTests` | `AppSettings` 關鍵常數、Clamp 行為、遊戲控制器調校快照，以及設定檔實際保存／讀回、併發保存、暫存清理、外來暫存檔保留與併發暫存檔誤刪回歸保護 | 52 |
+| `AppSettingsTests` | `AppSettings` 關鍵常數、Clamp 行為、遊戲控制器調校快照，以及設定檔實際保存／讀回、併發保存序列化與鎖定重試、暫存清理與失敗刪除重試、外來暫存檔保留與併發暫存檔誤刪回歸保護 | 54 |
 | `CmdKeyDispatcherTests` | `CmdKeyDispatcher` 對右鍵選單混合輸入的鍵盤命令轉譯與全域快捷鍵分派回歸保護 | 7 |
 | `DialogLayoutHelperTests` | `DialogLayoutHelper` 對話框版面輔助方法 | 9 |
 | `DialogLabelStabilityTests` | 片語管理／編輯對話框的動態計數標籤固定寬度、完整數字可視與零抖動回歸保護 | 3 |
@@ -54,7 +54,7 @@
 | `VibrationSafetyLimiterTests` | `VibrationSafetyLimiter` 熱保護、Duty Cycle 限制器與極端邊界保護；馬達數量熱成本倍率正規化，以及所有內建震動模式在冷啟動下不得被拒絕、單次超出預算改為降強度，以及Critical 自動連發（含不同模式交錯）降級、熱負載不失控，以及冷啟動短序列仍完整送出的回歸保護 | 20 |
 | `ButtonFeedbackRenderingTests` | Standard／Latest 原生色彩、焦點與高對比按壓、Dwell 可見襯底與全進度、Space／滑鼠交錯、Capture 取消、生命週期、字型更新、過期點擊接合、三主題過渡、七語系／RTL | 72 |
 | `BlinkFrameRenderingTests` | 實際螢幕非客戶區像素：前景視窗與背景色守門、擷取時平衡隱藏／還原游標以排除相位差、保留原始前後圖；Blink 完成／取消、有／無焦點還原，HWND、選取範圍及尺寸不變 | 4 |
-| **合計** | | **550** |
+| **合計** | | **552** |
 
 ## 二、執行方式 🚀
 
@@ -243,3 +243,9 @@ PR #95 的 GitHub Runner 為 100%／96 DPI，Dwell 襯底只有 1px；舊測試�
 PR #95 審查補強：新增 20 項（總數 543，UI 87、非 UI 456）。其中 6 項覆蓋滿格／停用 UI 特效後的生命週期取消、換權杖及 Dispose；14 項依訊息框 AutoSize 與最小尺寸規則量測七語系、預設／一般按鈕，逐像素確認部分與完整 Dwell 不遮住任何標題字形，且尺寸、Padding、Margin 與 HWND 不變。偏好尺寸在初始化量測時固定預留 Dwell 區域，保留原生 Latest 標題置中與動態強調色。
 
 審查修正本機驗證：淺色、深色及實際 Windows 高對比各 72/72；96 DPI 隔離渲染 72/72；實際關閉 Windows UI 特效後，滿格取消／換權杖／Dispose 共 6/6，高對比與 UI 特效皆已還原。完整本機 UI 82/87：5 項 FlaUI 選單／對話框操作失敗，失敗截圖顯示本機另有 pinentry 與觸控鍵盤，鍵盤遮住選單下方項目；保留失敗日誌，未略過或改寫這些測試，需以最新提交在乾淨 GitHub Runner 的完整 87 項結果確認。非 UI 另行完整重跑；Release 建置零警告零錯誤，資訊層級診斷報告皆為空。
+
+## AppSettings 併發持久化與暫存檔清理修正（2026-12-07）
+
+PR #105 CI 在非 UI 測試步驟偶發失敗於 `AppSettingsTests.WriteConfigToFile_ConcurrentWrites_LeavesValidJsonAndNoTempFiles`（88ms 結束並於隔離設定目錄留下未刪除的 `appsettings.json*.tmp`）。根因為：1. `AppSettings.WriteConfigToFile` 缺少類似 `PhraseService.PhrasePersistenceLock` 的專屬持久化鎖，同程序多執行緒併發寫入時會同時對 `appsettings.json` 呼叫 `File.Replace`／`File.Move` 競爭；2. 替換重試僅捕捉 `IOException`，未重試短暫鎖定或 `STATUS_DELETE_PENDING` 引發的 `UnauthorizedAccessException`；3. `TryDeleteConfigTempFile` 僅單次嘗試刪除且未等待短暫佔用釋放，隨後 `CleanupConfigTempFiles` 因 2 分鐘保留寬限期而略過該檔。
+
+修正內容：`AppSettings` 新增獨立的 `ConfigPersistenceLock`（`Save()` 以 `ConfigPersistenceLock` → `ConfigLock` 順序讀取序列化快照後才寫檔，`WriteConfigToFile` 亦於 `ConfigPersistenceLock` 內執行並以 `registeredTempPath` 確保 `finally` 解除活躍追蹤），`WriteConfigToFile` 與 `TryDeleteConfigTempFile` 均改為重試 `IOException` 與 `UnauthorizedAccessException` 並於刪除後確認檔案確實消失。`AppSettingsTests` 新增 2 項確定性回歸測試（目標檔已存在時多輪併發寫入、目標檔被獨占鎖定時失敗並清除暫存檔），測試總數更新為 552（非 UI 461、UI 91）。
