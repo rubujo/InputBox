@@ -47,7 +47,7 @@
 - **禁止多餘的 merge commit**：不得為同步 `main` 到 `dev` 或將 `dev` 整合回 `main` 新增 merge commit；不得使用 `--no-ff`、GitHub Create a merge commit 或 `--rebase-merges` 保留本輪不必要的分叉。檢查範圍是本輪 `origin/main..dev`，不要求重寫既有主幹歷史。
 - **保留既有 GPG 簽章環境與簽章要求**：新提交使用 `git commit -S`；rebase 會改變提交物件，舊簽章不能原封不動移植，必須用既有金鑰重新簽署，而不是讓重建提交變成未簽章。
 - rebase 後逐筆執行 `git verify-commit <SHA>`，驗證本輪所有提交；`git rev-list --merges origin/main..dev` 必須沒有輸出。任何簽章失敗都依第 3 節停止，不得修改 GPG 設定或關閉簽章。
-- 發布到 `main` 時必須保留已驗證的提交 SHA 與 GPG 簽章；僅有相同檔案樹、只在 `dev` 留下原簽章，或只看到 GitHub 的 Verified 標籤，均不足以證明符合使用者既有金鑰的簽章要求。
+- **簽章守門依整合路徑而異**：開啟或更新 PR 前，本輪每筆提交必須已通過 `git verify-commit`。本機 fast-forward 整合時，`main` 保留 `dev` 原提交 SHA 與使用者 GPG 簽章，合併後須再次驗證。僅在無法 fast-forward、改走 GitHub Rebase and merge 時，GitHub 重建的提交不帶使用者簽章，視為平台限制下可接受的結果；不得為了保留簽章而改用 merge commit、繞過 PR 或直接推送 `main`。此時完整性證據為「PR 前 `dev` 簽章已驗證」加上「合併後 `main` 檔案樹與通過 CI 的 PR head 相同」。
 
 ### 4.3 推送與 PR 守門
 
@@ -58,11 +58,11 @@
 
 ### 4.4 合併方法與遠端限制
 
-- **預設整合語意是 fast-forward**：經 PR 審查與 CI 守門後，讓 `main` 前移到已驗證的 `dev` 提交，不建立額外提交、不改寫 SHA，也不丟失既有 GPG 簽章。
-- **不得直接選用 GitHub Rebase and merge**：GitHub 會重建提交，不能保留原提交的簽章驗證。Squash and merge 也會建立新的提交，不能視為保留原 GPG 簽章的等價方式。一般 Create a merge commit 則違反本節的線性歷史要求。
-- 執行前必須確認實際平台與 repository ruleset 是否提供同時滿足 PR 守門、fast-forward 與保留簽章的整合方式；不得假設 GitHub 標準合併按鈕提供 fast-forward-only。
-- 若現有遠端規則無法同時滿足上述要求，**停止合併並向維護者具體回報衝突**，取得對整合方式或規則調整的明確授權後才可繼續。不得自行改成 merge commit、丟棄簽章、繞過保護或直接推送 `main`。
-- 合併後確認 PR 已 merged、`main` 新增的提交沒有 merge commit、簽章仍有效，並核對合併內容與通過 CI 的版本一致。追蹤合併後實際觸發的所有必要檢查至完成；若建置僅由 PR 觸發，須如實說明，不能聲稱 main push 已重跑建置與測試。
+- **本機操作預設整合語意是 fast-forward**：經 PR 審查與 CI 守門後，在本機以 `git merge --ff-only` 讓 `main` 前移到已驗證的 `dev` 提交，不建立額外提交、不改寫 SHA，也不丟失既有 GPG 簽章，並依 4.3 的規則推送。
+- **GitHub 網頁合併僅作為無法 fast-forward 時的備援**：可使用 Rebase and merge，維持線性歷史、不建立 merge commit；GitHub 會重建提交（新 SHA、不帶使用者 GPG 簽章），此為平台限制，不視為違規。不得使用 Create a merge commit；Squash and merge 會合併本輪提交並改寫歷史，僅在維護者明確指定時使用。
+- 執行前必須確認實際平台與 repository ruleset：確認本機 fast-forward 推送 `main` 是否被分支保護允許；若不允許，確認網頁 Rebase and merge 可用且不強制要求已簽章提交。不得假設 GitHub 標準合併按鈕提供 fast-forward-only。
+- 若現有遠端規則無法提供線性歷史的整合方式（例如只允許 merge commit），**停止合併並向維護者具體回報衝突**，取得對整合方式或規則調整的明確授權後才可繼續。不得自行改成 merge commit、繞過保護或直接推送 `main`。
+- 合併後確認 PR 已 merged、`main` 新增的提交沒有 merge commit。本機 fast-forward 須確認 `main` 與已驗證的 `dev` SHA 相同且簽章仍有效；網頁 Rebase and merge 則以 `git diff <PR head SHA> origin/main` 確認檔案樹一致，不要求重建提交帶簽章。追蹤合併後實際觸發的所有必要檢查至完成；若建置僅由 PR 觸發，須如實說明，不能聲稱 main push 已重跑建置與測試。
 
 ### 4.5 合併後立即重新對齊 dev
 
